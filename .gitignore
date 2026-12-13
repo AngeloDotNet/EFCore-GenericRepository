@@ -396,3 +396,6 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Local connection string for the integration tests (never commit it)
+appsettings.IntegrationTests.json
