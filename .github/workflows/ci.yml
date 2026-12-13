@@ -1,0 +1,49 @@
+name: CI Tests
+
+# Runs the tests only: it never packs or publishes. Publishing stays in dotnet.yml, which runs on main.
+on:
+  pull_request:
+    paths: [ 'src/**', 'tests/**', 'ClassLibrary.EFCore.sln', '.github/workflows/ci.yml' ]
+  push:
+    branches-ignore: [ main ]
+    paths: [ 'src/**', 'tests/**', 'ClassLibrary.EFCore.sln', '.github/workflows/ci.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NET_VERSION: '10.x'
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0 # avoid shallow clone so nbgv can do its work.
+
+    - name: Setup .NET SDK ${{ env.NET_VERSION }}
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ env.NET_VERSION }}
+        dotnet-quality: 'ga'
+
+    - name: Build with dotnet
+      run: dotnet build -c Release
+
+    - name: Run unit tests
+      run: dotnet run --project tests/ClassLibrary.EFCore.Tests -c Release --no-build
+
+    # Skipped (not failed) when the EFCORE_TESTS_SQLSERVER secret is not defined, for example on pull requests from forks
+    - name: Run integration tests
+      run: dotnet run --project tests/ClassLibrary.EFCore.IntegrationTests -c Release --no-build
+      env:
+        EFCORE_TESTS_SQLSERVER: ${{ secrets.EFCORE_TESTS_SQLSERVER }}

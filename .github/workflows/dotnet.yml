@@ -32,8 +32,14 @@ jobs:
     - name: Build with dotnet
       run: dotnet build -c Release
       
-#    - name: Run unit tests
-#      run: dotnet test
+    - name: Run unit tests
+      run: dotnet run --project tests/ClassLibrary.EFCore.Tests -c Release --no-build
+
+    # Skipped (not failed) when the EFCORE_TESTS_SQLSERVER secret is not defined
+    - name: Run integration tests
+      run: dotnet run --project tests/ClassLibrary.EFCore.IntegrationTests -c Release --no-build
+      env:
+        EFCORE_TESTS_SQLSERVER: ${{ secrets.EFCORE_TESTS_SQLSERVER }}
 
     - name: Nerdbank.GitVersioning 
       uses: dotnet/nbgv@v0.5
