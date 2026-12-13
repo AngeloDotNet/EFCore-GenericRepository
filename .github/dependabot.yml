@@ -9,6 +9,16 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # The library targets .NET 10: never propose .NET-aligned packages from version 11 onwards
+    ignore:
+      - dependency-name: "Microsoft.EntityFrameworkCore*"
+        versions: [">= 11.0.0"]
+      - dependency-name: "Microsoft.Extensions.*"
+        versions: [">= 11.0.0"]
+      - dependency-name: "Microsoft.AspNetCore.*"
+        versions: [">= 11.0.0"]
+      - dependency-name: "System.*"
+        versions: [">= 11.0.0"]
 
   # Enable version updates for GitHub Actions
   - package-ecosystem: "github-actions"
