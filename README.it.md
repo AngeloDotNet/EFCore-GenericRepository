@@ -1,3 +1,5 @@
+![EF Core Generic Repository](https://raw.githubusercontent.com/AngeloDotNet/EFCore-GenericRepository/main/banner.png)
+
 # Entity Framework Core Generic Repository
 
 🇬🇧 [Read in English](https://github.com/AngeloDotNet/EFCore-GenericRepository/blob/main/README.md)
@@ -197,6 +199,8 @@ var everything = await repository.IncludingDeleted().GetAllAsync();   // incluse
 
 Le eliminazioni fatte direttamente sul `DbContext` (`Remove`) non vengono convertite: solo il repository applica il soft delete.
 
+`ApplySoftDeleteQueryFilter()` registra un filtro con nome, `SoftDelete`, e `IncludingDeleted()` ignora solo quello: gli altri filtri di query, per esempio l'isolamento per tenant, restano attivi. Un filtro già dichiarato senza nome sulla stessa entità viene conservato (con il nome `Entity`); i filtri dichiarati dopo la chiamata devono avere un nome, perché EF Core non ammette filtri con e senza nome sulla stessa entità. Se invece nascondi le righe eliminate con un filtro tuo, `IncludingDeleted()` non lo ignora. `DisableQueryFilters()` in una specification, e `IgnoreQueryFilters()` senza argomenti, continuano a ignorare **tutti** i filtri.
+
 **Concorrenza ottimistica**
 
 Implementa `IConcurrencyAware` (un `byte[] RowVersion`) e chiama `ApplyConcurrencyTokens()` in `OnModelCreating`. Ogni update e delete controlla allora il token, e un'entità non aggiornata fa lanciare a EF Core una `DbUpdateConcurrencyException`, che il repository non avvolge:
@@ -272,7 +276,7 @@ await unitOfWork.ExecuteInTransactionAsync(async ct =>
 }, cancellationToken);
 ```
 
-Lancia `InvalidOperationException` fuori da una transazione e `NotSupportedException` con i provider che non hanno una sintassi di lock sulle righe (SQLite, in-memory); sono supportate solo le chiavi primarie a colonna singola. Tieni brevi queste transazioni: quelle lunghe bloccano gli altri scrittori e possono causare deadlock.
+Lancia `InvalidOperationException` fuori da una transazione e `NotSupportedException` con i provider che non hanno una sintassi di lock sulle righe (SQLite, in-memory); sono supportate solo le chiavi primarie a colonna singola. Tieni brevi queste transazioni: quelle lunghe bloccano gli altri scrittori e possono causare deadlock. Un'entità già tracciata dal contesto viene ricaricata con i valori bloccati, a meno che abbia modifiche in sospeso, che restano.
 
 **Unit of work e transazioni**
 
@@ -290,6 +294,8 @@ public class TransferService(IRepository<Account, int> accounts, IUnitOfWork uni
 
 Con `AutoSave = false`, chiama `unitOfWork.SaveChangesAsync()` per salvare in un colpo solo le modifiche in sospeso.
 
+Quando il provider ritenta in caso di errori transitori (`EnableRetryOnFailure`), l'intera azione viene rieseguita con il change tracker svuotato. Leggi le entità **dentro** l'azione, e salva o scarta le modifiche in sospeso prima di chiamare `ExecuteInTransactionAsync`: altrimenti lancia `InvalidOperationException`.
+
 **Note sul comportamento**
 
 - I metodi di lettura usano query senza tracking. Passa `asTracking: true` a `GetAllAsync`, `GetPagedAsync`, `FirstOrDefaultAsync` o `GetByIdAsync` per ottenere entità tracciate che puoi modificare e salvare con `IUnitOfWork.SaveChangesAsync`.
@@ -298,7 +304,7 @@ Con `AutoSave = false`, chiama `unitOfWork.SaveChangesAsync()` per salvare in un
 - Le entità create e aggiornate non vengono più scollegate dopo il salvataggio, quindi i valori generati dal database sono disponibili sull'istanza e il contesto mantiene il normale change tracking.
 - Poiché le entità create restano tracciate, aggiornare un'istanza diversa con la stessa chiave nello stesso contesto lancia un'eccezione; riusa l'istanza tracciata oppure svuota il change tracker (uno scope per richiesta evita il problema).
 - Le eccezioni di EF Core (`DbUpdateException`, `DbUpdateConcurrencyException`) vengono propagate così come sono, invece di essere avvolte in `InvalidOperationException` come nelle versioni precedenti.
-- `DeleteByIdAsync` rimuove l'entità senza caricarla; lancia `DbUpdateConcurrencyException` quando nessuna riga ha quell'id.
+- `DeleteByIdAsync`, `HardDeleteByIdAsync` e `RestoreAsync` non caricano l'entità, salvo quando il salvataggio automatico è disattivato, l'entità ha un token di concorrenza o filtri di query oltre al soft delete, oppure l'id è il valore predefinito. Lanciano `DbUpdateConcurrencyException` quando nessuna riga visibile ha quell'id.
 
 **Chiavi composite**
 

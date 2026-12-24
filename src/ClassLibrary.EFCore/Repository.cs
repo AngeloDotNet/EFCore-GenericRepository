@@ -1,272 +1,472 @@
 ﻿namespace ClassLibrary.EFCore;
 
 /// <summary>
-/// Provides CRUD and query operations for entities of type <typeparamref name="TEntity"/> using an Entity Framework
-/// Core <see cref="DbContext"/>. Query methods support optional includes, filtering, ordering, and pagination;
-/// asynchronous methods accept a <see cref="CancellationToken"/>.
+/// Provides CRUD, query, batch and bulk operations for entities of type <typeparamref name="TEntity"/> using an Entity
+/// Framework Core <see cref="DbContext"/>.
 /// </summary>
-/// <remarks>Methods use no-tracking queries and detach entities to avoid persistent tracking and deferred
-/// execution outside the context lifetime. Create, update, and delete operations wrap EF Core update exceptions in
-/// InvalidOperationException with contextual messages. Paging methods perform a separate count query to avoid including
-/// navigation properties in the count.</remarks>
+/// <remarks>Read operations use no-tracking queries unless stated otherwise. Write operations save immediately unless
+/// <see cref="RepositoryOptions.AutoSave"/> is disabled, in which case <see cref="IUnitOfWork"/> persists the changes.
+/// Entities implementing <see cref="ISoftDelete"/> are logically deleted unless <see cref="RepositoryOptions.SoftDeleteEnabled"/> is disabled.
+/// Entity Framework Core exceptions (<see cref="DbUpdateException"/>, <see cref="DbUpdateConcurrencyException"/>) are
+/// propagated unchanged.</remarks>
 /// <typeparam name="TEntity">The entity type managed by the repository; must implement <see cref="IEntity{TKey}"/>, be a reference type, and have
 /// a parameterless constructor.</typeparam>
 /// <typeparam name="TKey">The type of the entity identifier.</typeparam>
 /// <param name="dbContext">The Entity Framework Core <see cref="DbContext"/> used to access the database; must not be <see langword="null"/>.</param>
-public class Repository<TEntity, TKey>(DbContext dbContext) : IRepository<TEntity, TKey> where TEntity : class, IEntity<TKey>, new()
+/// <param name="options">Optional repository settings; defaults are used when <see langword="null"/>.</param>
+/// <param name="timeProvider">The clock used to stamp logical deletions; <see cref="TimeProvider.System"/> when <see langword="null"/>.</param>
+/// <param name="currentUserProvider">The optional source of the user recorded in <see cref="ISoftDelete.DeletedBy"/>.</param>
+public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? options = null, TimeProvider? timeProvider = null,
+    ICurrentUserProvider? currentUserProvider = null) : IRepository<TEntity, TKey> where TEntity : class, IEntity<TKey>, new()
 {
+    private readonly RepositoryOptions? sourceOptions = options;
+    private readonly ICurrentUserProvider? userProvider = currentUserProvider;
+    private readonly bool autoSave = options?.AutoSave ?? true;
+    private readonly bool softDeleteEnabled = options?.SoftDeleteEnabled ?? true;
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    private bool includeDeleted;
+
     /// <summary>
-    /// Gets the <see cref="DbContext" /> instance provided to the containing type.
+    /// Gets the <see cref="DbContext" /> instance used by this repository.
     /// </summary>
-    /// <remarks>Initialized by the constructor; the property is guaranteed non-<see langword="null" />.
-    /// Passing a <see langword="null" /> dbContext to the constructor throws an <see cref="ArgumentNullException" />.</remarks>
     public DbContext DbContext { get; } = dbContext ?? throw new ArgumentNullException(nameof(dbContext));
 
     /// <summary>
-    /// Retrieves entities asynchronously from the DbContext applying optional eager-loading, filtering, and ordering;
-    /// entities are materialized without change tracking.
+    /// Gets the entity set to query: logically deleted entities are included only on the view returned by <see cref="IncludingDeleted"/>.
     /// </summary>
-    /// <remarks>The query is executed with AsNoTracking to avoid change tracking and uses
-    /// ConfigureAwait(false). Provide includes and filters to limit transferred data and improve performance.</remarks>
-    /// <param name="includes">A function that applies EF Core Include/ThenInclude operations to the query; pass <see langword="null"/> to
-    /// include no related entities.</param>
-    /// <param name="filter">A predicate expression to filter the returned entities; pass <see langword="null"/> to return all entities.</param>
-    /// <param name="orderBy">A key selector expression to order the results; pass <see langword="null"/> to preserve the store's default
-    /// ordering.</param>
-    /// <param name="ascending">When <see langword="true"/>, order ascending; when <see langword="false"/>, order descending.</param>
-    /// <param name="cancellationToken">A <see cref="System.Threading.CancellationToken"/> to cancel the asynchronous operation.</param>
-    /// <returns>A task that resolves to a read-only list of entities matching the specified criteria; entities are returned not
-    /// tracked by the DbContext.</returns>
-    public async Task<IReadOnlyList<TEntity>> GetAllAsync(Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object>>? includes = null,
-        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true, CancellationToken cancellationToken = default)
+    protected IQueryable<TEntity> Set => includeDeleted ? WithDeleted(DbContext.Set<TEntity>()) : DbContext.Set<TEntity>();
+
+    /// <summary>
+    /// Gets the repository options this instance was created with.
+    /// </summary>
+    protected RepositoryOptions? Options => sourceOptions;
+
+    /// <summary>
+    /// Gets the clock used to stamp logical deletions.
+    /// </summary>
+    protected TimeProvider Clock => clock;
+
+    /// <summary>
+    /// Gets the optional provider of the current user.
+    /// </summary>
+    protected ICurrentUserProvider? UserProvider => userProvider;
+
+    private bool UsesSoftDelete => softDeleteEnabled && typeof(ISoftDelete).IsAssignableFrom(typeof(TEntity));
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TEntity>> GetAllAsync(Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null,
+        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true, CancellationToken cancellationToken = default,
+        Expression<Func<TEntity, object>>? thenBy = null, bool thenByAscending = true, bool asTracking = false)
     {
-        var set = DbContext.Set<TEntity>().AsNoTracking();
-        IQueryable<TEntity> query = set;
+        var query = BuildQuery(asTracking ? Set : Set.AsNoTracking(), includes, filter, orderBy, ascending, thenBy, thenByAscending);
 
-        if (includes is not null)
+        return await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public IQueryable<TEntity> Query(bool asTracking = false) => asTracking ? Set : Set.AsNoTracking();
+
+    /// <inheritdoc />
+    public async IAsyncEnumerable<TEntity> StreamAllAsync(Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null,
+        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true,
+        Expression<Func<TEntity, object>>? thenBy = null, bool thenByAscending = true,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var query = BuildQuery(Set.AsNoTracking(), includes, filter, orderBy, ascending, thenBy, thenByAscending);
+
+        await foreach (var entity in query.AsAsyncEnumerable().WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            query = includes(query);
+            yield return entity;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<TEntity?> GetByIdAsync(TKey id, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        return await Set.AsNoTracking()
+            .FirstOrDefaultAsync(ById(id), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<TEntity?> FirstOrDefaultAsync(Expression<Func<TEntity, bool>>? filter = null,
+        Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null, bool asTracking = false,
+        CancellationToken cancellationToken = default)
+    {
+        var set = Set;
+        var query = BuildQuery(asTracking ? set : set.AsNoTracking(), includes, filter, null, true);
+
+        return await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> AnyAsync(Expression<Func<TEntity, bool>>? filter = null, CancellationToken cancellationToken = default)
+    {
+        var query = BuildQuery(Set.AsNoTracking(), null, filter, null, true);
+
+        return await query.AnyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> CountAsync(Expression<Func<TEntity, bool>>? filter = null, CancellationToken cancellationToken = default)
+    {
+        var query = BuildQuery(Set.AsNoTracking(), null, filter, null, true);
+
+        return await query.CountAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<TEntity?> GetByIdAsync(TKey id, Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes,
+        bool asTracking = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        var set = Set;
+        var query = BuildQuery(asTracking ? set : set.AsNoTracking(), includes, ById(id), null, true);
+
+        return await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TEntity>> GetByIdsAsync(IEnumerable<TKey> ids,
+        Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+
+        var keys = ids.ToList();
+        var parameter = Expression.Parameter(typeof(TEntity), "e");
+        var contains = Expression.Call(typeof(Enumerable), nameof(Enumerable.Contains), [typeof(TKey)],
+            Captured(keys), Expression.Property(parameter, nameof(IEntity<TKey>.Id)));
+        var filter = Expression.Lambda<Func<TEntity, bool>>(contains, parameter);
+
+        var query = BuildQuery(Set.AsNoTracking(), includes, filter, null, true);
+
+        return await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> ExistsAsync(TKey id, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        return await Set.AsNoTracking().AnyAsync(ById(id), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<TEntity?> GetByIdForUpdateAsync(TKey id, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        if (DbContext.Database.CurrentTransaction is null)
+        {
+            throw new InvalidOperationException("GetByIdForUpdateAsync requires an active transaction: the row lock is released when the transaction ends.");
         }
 
-        if (filter is not null)
+        var entityType = DbContext.Model.FindEntityType(typeof(TEntity))
+            ?? throw new InvalidOperationException($"{typeof(TEntity).Name} is not part of the model.");
+        var tableName = entityType.GetTableName()
+            ?? throw new InvalidOperationException($"{typeof(TEntity).Name} is not mapped to a table.");
+        var schema = entityType.GetSchema();
+        var key = entityType.FindPrimaryKey();
+
+        if (key is null || key.Properties.Count != 1)
         {
-            query = query.Where(filter);
+            throw new InvalidOperationException($"{typeof(TEntity).Name} must have a single-column primary key.");
         }
 
-        if (orderBy is not null)
+        var sqlHelper = DbContext.GetService<ISqlGenerationHelper>();
+        var keyColumn = key.Properties[0].GetColumnName(StoreObjectIdentifier.Table(tableName, schema))
+            ?? throw new InvalidOperationException($"The key of {typeof(TEntity).Name} is not mapped to a column.");
+
+        var sql = PessimisticLockSql.Build(DbContext.Database.ProviderName, sqlHelper.DelimitIdentifier(tableName, schema),
+            sqlHelper.DelimitIdentifier(keyColumn), "{0}");
+
+        IQueryable<TEntity> query = DbContext.Set<TEntity>().FromSqlRaw(sql, ToProviderValue(key.Properties[0], id!));
+
+        if (includeDeleted)
         {
-            query = ascending ? query.OrderBy(orderBy) : query.OrderByDescending(orderBy);
+            query = WithDeleted(query);
         }
 
-        var list = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-
-        return list;
+        return await ReadFreshAsync(query, id, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Gets an entity by its primary key asynchronously and detaches it from the repository DbContext so it is not
-    /// tracked.
+    /// Converts a key to the value stored in the database, applying the value converter of the property if it has one.
     /// </summary>
-    /// <remarks>The retrieved entity is detached from the DbContext to avoid tracking by the
-    /// repository.</remarks>
-    /// <param name="id">The primary key value of the entity to retrieve.</param>
-    /// <param name="cancellationToken">A cancellation token to cancel the asynchronous operation.</param>
-    /// <returns>The entity with the specified key if found; otherwise, <see langword="null" />.</returns>
-    public async Task<TEntity?> GetByIdAsync(TKey id, CancellationToken cancellationToken = default)
+    internal static object ToProviderValue(IProperty property, object value)
+        => property.GetTypeMapping().Converter?.ConvertToProvider(value) ?? value;
+
+    /// <summary>
+    /// Runs a tracking query for a single entity and returns the current database values. EF Core returns an already tracked
+    /// instance unchanged, so that instance is reloaded, unless it has pending changes, which are kept.
+    /// </summary>
+    internal async Task<TEntity?> ReadFreshAsync(IQueryable<TEntity> query, TKey id, CancellationToken cancellationToken)
     {
-        // FindAsync requires object[] for composite keys; single key wrapped in object[]
-        var entity = await DbContext.Set<TEntity>().FindAsync([id], cancellationToken).ConfigureAwait(false);
+        var tracked = FindTracked(id);
+        var entity = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
 
-        if (entity is null)
+        if (entity is not null && ReferenceEquals(entity, tracked))
         {
-            return null;
-        }
+            var entry = DbContext.Entry(entity);
 
-        // Detach to avoid keeping the entity tracked by the repository's context
-        DbContext.Entry(entity).State = EntityState.Detached;
+            if (entry.State == EntityState.Unchanged)
+            {
+                await entry.ReloadAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
 
         return entity;
     }
 
-    /// <summary>
-    /// Creates the specified entity in the database asynchronously, saves changes, and detaches the entity from the
-    /// DbContext.
-    /// </summary>
-    /// <remarks>Throws ArgumentNullException if <see langword="null" />. After a successful save the entity
-    /// is detached from the DbContext to avoid long‑lived tracking.</remarks>
-    /// <param name="entity">The entity to add and persist.</param>
-    /// <param name="cancellationToken">A cancellation token to observe while performing the operation.</param>
-    /// <returns>A task that represents the asynchronous create operation.</returns>
-    /// <exception cref="InvalidOperationException">Thrown if saving changes fails; a DbUpdateException is wrapped as the inner exception.</exception>
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TResult>> GetProjectedAsync<TResult>(Expression<Func<TEntity, TResult>> selector,
+        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+
+        var query = BuildQuery(Set.AsNoTracking(), null, filter, orderBy, ascending);
+
+        return await query.Select(selector).ToListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> AddOrUpdateAsync(TEntity entity, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+
+        var set = DbContext.Set<TEntity>();
+
+        var entry = DbContext.Entry(entity);
+
+        // A pending insert stays an insert
+        if (entry.State == EntityState.Added)
+        {
+            await SaveAsync(cancellationToken).ConfigureAwait(false);
+
+            return true;
+        }
+
+        // An unset generated key is always a new entity. Logically deleted rows still exist: they must be updated, not inserted again
+        var exists = entry.IsKeySet
+            && (FindTracked(entity.Id) is not null
+                || await WithDeleted(set).AsNoTracking().AnyAsync(ById(entity.Id), cancellationToken).ConfigureAwait(false));
+
+        if (exists)
+        {
+            set.Update(entity);
+        }
+        else
+        {
+            await set.AddAsync(entity, cancellationToken).ConfigureAwait(false);
+        }
+
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
+
+        return !exists;
+    }
+
+    /// <inheritdoc />
     public async Task CreateAsync(TEntity entity, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entity);
 
-        var set = DbContext.Set<TEntity>();
-
-        await set.AddAsync(entity, cancellationToken).ConfigureAwait(false);
-
-        try
-        {
-            await DbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateException ex)
-        {
-            throw new InvalidOperationException($"Failed to create entity of type {typeof(TEntity).Name}.", ex);
-        }
-
-        // Detach to avoid holding references in the context
-        DbContext.Entry(entity).State = EntityState.Detached;
+        await DbContext.Set<TEntity>().AddAsync(entity, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Updates the specified <typeparamref name="TEntity" /> in the DbContext and persists changes asynchronously.
-    /// </summary>
-    /// <remarks>After a successful save the entity is detached from the DbContext. An <see
-    /// cref="ArgumentNullException" /> is thrown if <paramref name="entity" /> is <see langword="null" />.</remarks>
-    /// <param name="entity">The entity to update; must not be <see langword="null" />.</param>
-    /// <param name="cancellationToken">A cancellation token that can be used to cancel the asynchronous operation.</param>
-    /// <returns>A <see cref="Task" /> that represents the asynchronous operation.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when a concurrency conflict occurs while saving changes; the original <see
-    /// cref="Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException" /> is provided as the inner exception.</exception>
+    /// <inheritdoc />
+    public async Task CreateRangeAsync(IEnumerable<TEntity> entities, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entities);
+
+        await DbContext.Set<TEntity>().AddRangeAsync(entities, cancellationToken).ConfigureAwait(false);
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async Task UpdateAsync(TEntity entity, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entity);
 
-        var set = DbContext.Set<TEntity>();
-        set.Update(entity);
+        DbContext.Set<TEntity>().Update(entity);
 
-        try
-        {
-            await DbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateConcurrencyException ex)
-        {
-            throw new InvalidOperationException($"Concurrency conflict when updating entity of type {typeof(TEntity).Name}.", ex);
-        }
-
-        DbContext.Entry(entity).State = EntityState.Detached;
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Deletes the specified entity from the DbContext and persists the change asynchronously.
-    /// </summary>
-    /// <remarks>Validates that the entity is not null and throws <see cref="ArgumentNullException"/> when it
-    /// is. Calls <see
-    /// cref="Microsoft.EntityFrameworkCore.DbContext.SaveChangesAsync(System.Threading.CancellationToken)"/> and wraps
-    /// any <see cref="Microsoft.EntityFrameworkCore.DbUpdateException"/> in an <see
-    /// cref="InvalidOperationException"/>.</remarks>
-    /// <param name="entity">The entity to delete.</param>
-    /// <param name="cancellationToken">A cancellation token to cancel the asynchronous operation.</param>
-    /// <returns>A task that represents the asynchronous delete operation; completes when the entity has been removed and changes
-    /// have been saved.</returns>
-    /// <exception cref="InvalidOperationException">Thrown if saving changes to the database fails; the original DbUpdateException is provided as the inner
-    /// exception.</exception>
+    /// <inheritdoc />
+    public async Task UpdateRangeAsync(IEnumerable<TEntity> entities, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entities);
+
+        DbContext.Set<TEntity>().UpdateRange(entities);
+
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Entities implementing <see cref="ISoftDelete"/> are logically deleted unless <see cref="RepositoryOptions.SoftDeleteEnabled"/> is disabled.</remarks>
     public async Task DeleteAsync(TEntity entity, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entity);
 
-        var set = DbContext.Set<TEntity>();
-        set.Remove(entity);
+        RemoveOrMarkDeleted(entity);
 
-        try
-        {
-            await DbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateException ex)
-        {
-            throw new InvalidOperationException($"Failed to delete entity of type {typeof(TEntity).Name}.", ex);
-        }
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Deletes the entity with the specified primary key from the database asynchronously.
-    /// </summary>
-    /// <remarks>Attaches a stub entity with the specified key to the DbContext and removes it to avoid an
-    /// extra database round-trip.</remarks>
-    /// <param name="id">The primary key value of the entity to delete.</param>
-    /// <param name="cancellationToken">A token to monitor for cancellation of the asynchronous operation.</param>
-    /// <returns>A task that represents the asynchronous delete operation.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when the underlying database update fails while attempting to delete the entity; the original
-    /// DbUpdateException is wrapped as the inner exception.</exception>
+    /// <inheritdoc />
+    /// <remarks>If an entity with the same key is already tracked it is used; otherwise a stub entity carrying only the key is used,
+    /// avoiding a database round-trip. The row is loaded first when the entity type has a concurrency token (for example a row version),
+    /// because a stub cannot know the current token, or has query filters besides soft delete, so that hidden rows are not touched. Entities implementing <see cref="ISoftDelete"/> are logically deleted
+    /// unless <see cref="RepositoryOptions.SoftDeleteEnabled"/> is disabled.</remarks>
     public async Task DeleteByIdAsync(TKey id, CancellationToken cancellationToken = default)
     {
-        // Create a stub entity with key set to avoid an extra database round-trip
-        var entity = new TEntity { Id = id };
+        ArgumentNullException.ThrowIfNull(id);
 
-        DbContext.Set<TEntity>().Attach(entity);
+        await WriteByIdAsync(id, RemoveOrMarkDeleted, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task DeleteRangeAsync(IEnumerable<TEntity> entities, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entities);
+
+        foreach (var entity in entities)
+        {
+            RemoveOrMarkDeleted(entity);
+        }
+
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task HardDeleteAsync(TEntity entity, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+
         DbContext.Set<TEntity>().Remove(entity);
 
-        try
+        await SaveAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task HardDeleteByIdAsync(TKey id, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        await WriteByIdAsync(id, entity => DbContext.Set<TEntity>().Remove(entity), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task RestoreAsync(TKey id, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+
+        if (!typeof(ISoftDelete).IsAssignableFrom(typeof(TEntity)))
         {
-            await DbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            throw new InvalidOperationException($"{typeof(TEntity).Name} does not implement {nameof(ISoftDelete)}.");
         }
-        catch (DbUpdateException ex)
+
+        await WriteByIdAsync(id, entity =>
         {
-            throw new InvalidOperationException($"Failed to delete entity of type {typeof(TEntity).Name} with id '{id}'.", ex);
-        }
+            var soft = (ISoftDelete)entity;
+            soft.IsDeleted = false;
+            soft.DeletedAt = null;
+            soft.DeletedBy = null;
+
+            MarkSoftDeleteFieldsModified(entity);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public IRepository<TEntity, TKey> IncludingDeleted() => CreateDeletedAwareView();
+
+    /// <summary>
+    /// Creates a repository over the same context whose queries also return logically deleted entities.
+    /// Derived classes call it to get a view of their own type through <see cref="CreateView"/>.
+    /// </summary>
+    /// <returns>The new repository.</returns>
+    protected Repository<TEntity, TKey> CreateDeletedAwareView()
+    {
+        var view = CreateView();
+        view.includeDeleted = true;
+
+        return view;
     }
 
     /// <summary>
-    /// Retrieves a single page of entities matching the optional filter, applying optional eager-loading includes and
-    /// ordering, and returns pagination metadata.
+    /// Creates a new instance of the same repository type over the same context and settings. Override it in derived classes
+    /// so that views (see <see cref="IncludingDeleted"/>) keep the derived type.
     /// </summary>
-    /// <remarks>Counting is performed against a query without includes or ordering to improve performance.
-    /// The query is executed with AsNoTracking and uses Skip/Take for paging. The method honors the provided
-    /// CancellationToken and uses ConfigureAwait(false) when awaiting database operations.</remarks>
-    /// <param name="pageNumber">One-based index of the page to return. Must be greater than or equal to <see langword="1" />.</param>
-    /// <param name="pageSize">Number of items per page. Must be greater than <see langword="0" />.</param>
-    /// <param name="includes">Function that applies eager-loading includes to the query, or <see langword="null" /> to omit related-entity
-    /// includes.</param>
-    /// <param name="filter">Predicate expression used to filter the result set, or <see langword="null" /> to include all entities.</param>
-    /// <param name="orderBy">Key selector expression used to order the results, or <see langword="null" /> to leave ordering unspecified.</param>
-    /// <param name="ascending">If <see langword="true" />, order ascending; if <see langword="false" />, order descending.</param>
-    /// <param name="cancellationToken">Token to observe while waiting for the task to complete; supports canceling the database query and defaults to
-    /// <see langword="default" />.</param>
-    /// <returns>A <see cref="PaginatedResult{TEntity}" /> containing the requested page of items and pagination metadata
-    /// (CurrentPage, PageSize, TotalItems, Items).</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="pageNumber" /> is less than 1 or <paramref name="pageSize" /> is less than or equal
-    /// to 0.</exception>
-    public async Task<PaginatedResult<TEntity>> GetAllPagingAsync(int pageNumber, int pageSize, Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object>>? includes = null,
-        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true, CancellationToken cancellationToken = default)
+    /// <returns>The new repository.</returns>
+    protected virtual Repository<TEntity, TKey> CreateView() => new(DbContext, sourceOptions, clock, userProvider);
+
+    /// <inheritdoc />
+    public async Task<int> ExecuteUpdateAsync(Expression<Func<TEntity, bool>> filter, Action<UpdateSettersBuilder<TEntity>> setters,
+        CancellationToken cancellationToken = default)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(pageNumber, 1, nameof(pageNumber));
-        ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1, nameof(pageSize));
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(setters);
 
-        var set = DbContext.Set<TEntity>().AsNoTracking();
+        return await Set.Where(filter).ExecuteUpdateAsync(setters, cancellationToken).ConfigureAwait(false);
+    }
 
-        // Base query used for counting - avoid includes/ordering for the count to improve performance
-        IQueryable<TEntity> countQuery = set;
+    /// <inheritdoc />
+    /// <remarks>For entities implementing <see cref="ISoftDelete"/> (with soft delete enabled) the rows are logically deleted with a single
+    /// UPDATE statement instead of being removed.</remarks>
+    public async Task<int> ExecuteDeleteAsync(Expression<Func<TEntity, bool>> filter, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
 
-        if (filter is not null)
+        if (UsesSoftDelete)
         {
-            countQuery = countQuery.Where(filter);
+            var now = (DateTimeOffset?)clock.GetUtcNow();
+            var user = userProvider?.GetCurrentUser();
+
+            return await Set.Where(filter).ExecuteUpdateAsync(s => s
+                .SetProperty(Property<bool>(nameof(ISoftDelete.IsDeleted)), true)
+                .SetProperty(Property<DateTimeOffset?>(nameof(ISoftDelete.DeletedAt)), now)
+                .SetProperty(Property<string?>(nameof(ISoftDelete.DeletedBy)), user), cancellationToken).ConfigureAwait(false);
         }
 
-        var totalItems = await countQuery.CountAsync(cancellationToken).ConfigureAwait(false);
+        return await Set.Where(filter).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        // Query used for fetching page - includes and ordering matter here
-        IQueryable<TEntity> query = set;
+    /// <inheritdoc />
+    public Task<PaginatedResult<TEntity>> GetPagedAsync(int pageNumber, int pageSize, Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null,
+        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true, CancellationToken cancellationToken = default,
+        Expression<Func<TEntity, object>>? thenBy = null, bool thenByAscending = true, bool asTracking = false)
+        => GetAllPagingAsync(pageNumber, pageSize, includes, filter, orderBy, ascending, cancellationToken, thenBy, thenByAscending, asTracking);
 
-        if (includes is not null)
+    /// <inheritdoc />
+    public async Task<PaginatedResult<TEntity>> GetAllPagingAsync(int pageNumber, int pageSize, Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes = null,
+        Expression<Func<TEntity, bool>>? filter = null, Expression<Func<TEntity, object>>? orderBy = null, bool ascending = true, CancellationToken cancellationToken = default,
+        Expression<Func<TEntity, object>>? thenBy = null, bool thenByAscending = true, bool asTracking = false)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(pageNumber, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
+
+        var skip = (long)(pageNumber - 1) * pageSize;
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(skip, int.MaxValue, nameof(pageNumber));
+
+        var set = asTracking ? Set : Set.AsNoTracking();
+
+        // Count without includes/ordering to keep the query cheap
+        var totalItems = await BuildQuery(set, null, filter, null, true).CountAsync(cancellationToken).ConfigureAwait(false);
+
+        var query = BuildQuery(set, includes, filter, orderBy, ascending, thenBy, thenByAscending);
+
+        // Paging needs a deterministic order, otherwise pages may overlap or skip rows
+        if (orderBy is null)
         {
-            query = includes(query);
+            query = ascending ? query.OrderBy(e => e.Id) : query.OrderByDescending(e => e.Id);
         }
-
-        if (filter is not null)
-        {
-            query = query.Where(filter);
-        }
-
-        if (orderBy is not null)
-        {
-            query = ascending ? query.OrderBy(orderBy) : query.OrderByDescending(orderBy);
-        }
-
-        var skip = (pageNumber - 1) * pageSize;
 
         var items = await query
-            .Skip(skip)
+            .Skip((int)skip)
             .Take(pageSize)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -279,4 +479,151 @@ public class Repository<TEntity, TKey>(DbContext dbContext) : IRepository<TEntit
             Items = items
         };
     }
+
+    private static IQueryable<TEntity> BuildQuery(IQueryable<TEntity> query, Func<IQueryable<TEntity>, IIncludableQueryable<TEntity, object?>>? includes,
+        Expression<Func<TEntity, bool>>? filter, Expression<Func<TEntity, object>>? orderBy, bool ascending,
+        Expression<Func<TEntity, object>>? thenBy = null, bool thenByAscending = true)
+    {
+        if (thenBy is not null && orderBy is null)
+        {
+            throw new ArgumentException("A secondary ordering requires a primary ordering.", nameof(thenBy));
+        }
+
+        if (includes is not null)
+        {
+            query = includes(query);
+        }
+
+        if (filter is not null)
+        {
+            query = query.Where(filter);
+        }
+
+        if (orderBy is not null)
+        {
+            query = ascending ? query.OrderBy(orderBy) : query.OrderByDescending(orderBy);
+
+            if (thenBy is not null)
+            {
+                var ordered = (IOrderedQueryable<TEntity>)query;
+                query = thenByAscending ? ordered.ThenBy(thenBy) : ordered.ThenByDescending(thenBy);
+            }
+        }
+
+        return query;
+    }
+
+    private static Expression<Func<TEntity, bool>> ById(TKey id)
+    {
+        var parameter = Expression.Parameter(typeof(TEntity), "e");
+        var body = Expression.Equal(Expression.Property(parameter, nameof(IEntity<TKey>.Id)), Captured(id));
+
+        return Expression.Lambda<Func<TEntity, bool>>(body, parameter);
+    }
+
+    private static Expression<Func<TEntity, TProperty>> Property<TProperty>(string name)
+    {
+        var parameter = Expression.Parameter(typeof(TEntity), "e");
+
+        return Expression.Lambda<Func<TEntity, TProperty>>(Expression.Property(parameter, name), parameter);
+    }
+
+    /// <summary>
+    /// Wraps a value so that EF Core sends it as a query parameter, as it does for a captured variable, instead of a literal.
+    /// </summary>
+    private static MemberExpression Captured<TValue>(TValue value)
+        => Expression.Field(Expression.Constant(new StrongBox<TValue>(value)), nameof(StrongBox<TValue>.Value));
+
+    /// <summary>
+    /// Ignores the soft delete filter only: any other query filter (for example tenant isolation) stays in force.
+    /// </summary>
+    private static IQueryable<TEntity> WithDeleted(IQueryable<TEntity> query)
+        => query.IgnoreQueryFilters([ModelBuilderExtensions.SoftDeleteFilterName]);
+
+    private bool HasOtherQueryFilters()
+        => DbContext.Model.FindEntityType(typeof(TEntity))?.GetRootType().GetDeclaredQueryFilters()
+            .Any(f => f.Key != ModelBuilderExtensions.SoftDeleteFilterName) ?? false;
+
+    private TEntity? FindTracked(TKey id)
+        => DbContext.Set<TEntity>().Local.FirstOrDefault(e => EqualityComparer<TKey>.Default.Equals(e.Id, id));
+
+    /// <summary>
+    /// Applies a write to the entity with the given key and saves it. The tracked instance is used if there is one. Otherwise a
+    /// stub carrying only the key avoids a database round-trip, and is detached afterwards so it is never read as a real entity.
+    /// The row is loaded instead when a stub cannot work: the change stays pending (no auto save), the entity has a concurrency
+    /// token (the stub cannot know it), it has query filters besides soft delete (a stub would bypass them, for example tenant
+    /// isolation), or the key has its default value (EF Core would treat the stub as a new entity).
+    /// </summary>
+    /// <exception cref="DbUpdateConcurrencyException">No row with the given key exists.</exception>
+    private async Task WriteByIdAsync(TKey id, Action<TEntity> change, CancellationToken cancellationToken)
+    {
+        var entity = FindTracked(id);
+        var isStub = false;
+
+        if (entity is null)
+        {
+            var hasConcurrencyToken = DbContext.Model.FindEntityType(typeof(TEntity))?.GetProperties().Any(p => p.IsConcurrencyToken) ?? false;
+            isStub = autoSave && !hasConcurrencyToken && !HasOtherQueryFilters() && !EqualityComparer<TKey>.Default.Equals(id, default);
+
+            entity = isStub
+                ? new TEntity { Id = id }
+                : await WithDeleted(DbContext.Set<TEntity>()).FirstOrDefaultAsync(ById(id), cancellationToken).ConfigureAwait(false)
+                    ?? throw new DbUpdateConcurrencyException($"No {typeof(TEntity).Name} with id '{id}' exists.");
+        }
+
+        try
+        {
+            change(entity);
+
+            await SaveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (isStub)
+            {
+                DbContext.Entry(entity).State = EntityState.Detached;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Logically deletes the entity when its type supports it and soft delete is enabled; otherwise removes it physically.
+    /// </summary>
+    private void RemoveOrMarkDeleted(TEntity entity)
+    {
+        if (!UsesSoftDelete || DbContext.Entry(entity).State == EntityState.Added)
+        {
+            // An entity that was never persisted has nothing to soft delete
+            DbContext.Set<TEntity>().Remove(entity);
+
+            return;
+        }
+
+        var soft = (ISoftDelete)entity;
+        soft.IsDeleted = true;
+        soft.DeletedAt = clock.GetUtcNow();
+        soft.DeletedBy = userProvider?.GetCurrentUser();
+
+        MarkSoftDeleteFieldsModified(entity);
+    }
+
+    /// <summary>
+    /// Attaches the entity if needed and flags only the soft delete columns as modified, so no other column is written.
+    /// </summary>
+    private void MarkSoftDeleteFieldsModified(TEntity entity)
+    {
+        var entry = DbContext.Entry(entity);
+
+        if (entry.State == EntityState.Detached)
+        {
+            DbContext.Set<TEntity>().Attach(entity);
+        }
+
+        entry.Property(nameof(ISoftDelete.IsDeleted)).IsModified = true;
+        entry.Property(nameof(ISoftDelete.DeletedAt)).IsModified = true;
+        entry.Property(nameof(ISoftDelete.DeletedBy)).IsModified = true;
+    }
+
+    private Task SaveAsync(CancellationToken cancellationToken)
+        => autoSave ? DbContext.SaveChangesAsync(cancellationToken) : Task.CompletedTask;
 }
