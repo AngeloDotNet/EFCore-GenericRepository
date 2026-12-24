@@ -1,5 +1,6 @@
 ﻿global using System.Linq.Expressions;
 global using System.Runtime.CompilerServices;
+global using ClassLibrary.EFCore.Extensions;
 global using ClassLibrary.EFCore.Interfaces;
 global using ClassLibrary.EFCore.Specifications;
 global using ClassLibrary.EFCore.Locking;

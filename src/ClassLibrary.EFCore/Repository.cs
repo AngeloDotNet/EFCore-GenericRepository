@@ -34,7 +34,7 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
     /// <summary>
     /// Gets the entity set to query: logically deleted entities are included only on the view returned by <see cref="IncludingDeleted"/>.
     /// </summary>
-    protected IQueryable<TEntity> Set => includeDeleted ? DbContext.Set<TEntity>().IgnoreQueryFilters() : DbContext.Set<TEntity>();
+    protected IQueryable<TEntity> Set => includeDeleted ? WithDeleted(DbContext.Set<TEntity>()) : DbContext.Set<TEntity>();
 
     /// <summary>
     /// Gets the repository options this instance was created with.
@@ -137,7 +137,7 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
         var keys = ids.ToList();
         var parameter = Expression.Parameter(typeof(TEntity), "e");
         var contains = Expression.Call(typeof(Enumerable), nameof(Enumerable.Contains), [typeof(TKey)],
-            Expression.Constant(keys), Expression.Property(parameter, nameof(IEntity<TKey>.Id)));
+            Captured(keys), Expression.Property(parameter, nameof(IEntity<TKey>.Id)));
         var filter = Expression.Lambda<Func<TEntity, bool>>(contains, parameter);
 
         var query = BuildQuery(Set.AsNoTracking(), includes, filter, null, true);
@@ -182,14 +182,42 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
         var sql = PessimisticLockSql.Build(DbContext.Database.ProviderName, sqlHelper.DelimitIdentifier(tableName, schema),
             sqlHelper.DelimitIdentifier(keyColumn), "{0}");
 
-        IQueryable<TEntity> query = DbContext.Set<TEntity>().FromSqlRaw(sql, id);
+        IQueryable<TEntity> query = DbContext.Set<TEntity>().FromSqlRaw(sql, ToProviderValue(key.Properties[0], id!));
 
         if (includeDeleted)
         {
-            query = query.IgnoreQueryFilters();
+            query = WithDeleted(query);
         }
 
-        return await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadFreshAsync(query, id, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Converts a key to the value stored in the database, applying the value converter of the property if it has one.
+    /// </summary>
+    internal static object ToProviderValue(IProperty property, object value)
+        => property.GetTypeMapping().Converter?.ConvertToProvider(value) ?? value;
+
+    /// <summary>
+    /// Runs a tracking query for a single entity and returns the current database values. EF Core returns an already tracked
+    /// instance unchanged, so that instance is reloaded, unless it has pending changes, which are kept.
+    /// </summary>
+    internal async Task<TEntity?> ReadFreshAsync(IQueryable<TEntity> query, TKey id, CancellationToken cancellationToken)
+    {
+        var tracked = FindTracked(id);
+        var entity = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+
+        if (entity is not null && ReferenceEquals(entity, tracked))
+        {
+            var entry = DbContext.Entry(entity);
+
+            if (entry.State == EntityState.Unchanged)
+            {
+                await entry.ReloadAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return entity;
     }
 
     /// <inheritdoc />
@@ -211,9 +239,20 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
 
         var set = DbContext.Set<TEntity>();
 
-        // Logically deleted rows still exist: they must be updated, not inserted again
-        var exists = set.Local.Any(e => EqualityComparer<TKey>.Default.Equals(e.Id, entity.Id))
-            || await set.IgnoreQueryFilters().AsNoTracking().AnyAsync(ById(entity.Id), cancellationToken).ConfigureAwait(false);
+        var entry = DbContext.Entry(entity);
+
+        // A pending insert stays an insert
+        if (entry.State == EntityState.Added)
+        {
+            await SaveAsync(cancellationToken).ConfigureAwait(false);
+
+            return true;
+        }
+
+        // An unset generated key is always a new entity. Logically deleted rows still exist: they must be updated, not inserted again
+        var exists = entry.IsKeySet
+            && (FindTracked(entity.Id) is not null
+                || await WithDeleted(set).AsNoTracking().AnyAsync(ById(entity.Id), cancellationToken).ConfigureAwait(false));
 
         if (exists)
         {
@@ -280,16 +319,14 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
 
     /// <inheritdoc />
     /// <remarks>If an entity with the same key is already tracked it is used; otherwise a stub entity carrying only the key is used,
-    /// avoiding a database round-trip. When the entity type has a concurrency token (for example a row version) the row is loaded
-    /// first, because a stub cannot know the current token. Entities implementing <see cref="ISoftDelete"/> are logically deleted
+    /// avoiding a database round-trip. The row is loaded first when the entity type has a concurrency token (for example a row version),
+    /// because a stub cannot know the current token, or has query filters besides soft delete, so that hidden rows are not touched. Entities implementing <see cref="ISoftDelete"/> are logically deleted
     /// unless <see cref="RepositoryOptions.SoftDeleteEnabled"/> is disabled.</remarks>
     public async Task DeleteByIdAsync(TKey id, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        RemoveOrMarkDeleted(await TrackedOrStubAsync(id, cancellationToken).ConfigureAwait(false));
-
-        await SaveAsync(cancellationToken).ConfigureAwait(false);
+        await WriteByIdAsync(id, RemoveOrMarkDeleted, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -320,9 +357,7 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
     {
         ArgumentNullException.ThrowIfNull(id);
 
-        DbContext.Set<TEntity>().Remove(await TrackedOrStubAsync(id, cancellationToken).ConfigureAwait(false));
-
-        await SaveAsync(cancellationToken).ConfigureAwait(false);
+        await WriteByIdAsync(id, entity => DbContext.Set<TEntity>().Remove(entity), cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -335,15 +370,15 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
             throw new InvalidOperationException($"{typeof(TEntity).Name} does not implement {nameof(ISoftDelete)}.");
         }
 
-        var entity = await TrackedOrStubAsync(id, cancellationToken).ConfigureAwait(false);
-        var soft = (ISoftDelete)entity;
-        soft.IsDeleted = false;
-        soft.DeletedAt = null;
-        soft.DeletedBy = null;
+        await WriteByIdAsync(id, entity =>
+        {
+            var soft = (ISoftDelete)entity;
+            soft.IsDeleted = false;
+            soft.DeletedAt = null;
+            soft.DeletedBy = null;
 
-        MarkSoftDeleteFieldsModified(entity);
-
-        await SaveAsync(cancellationToken).ConfigureAwait(false);
+            MarkSoftDeleteFieldsModified(entity);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -481,7 +516,7 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
     private static Expression<Func<TEntity, bool>> ById(TKey id)
     {
         var parameter = Expression.Parameter(typeof(TEntity), "e");
-        var body = Expression.Equal(Expression.Property(parameter, nameof(IEntity<TKey>.Id)), Expression.Constant(id, typeof(TKey)));
+        var body = Expression.Equal(Expression.Property(parameter, nameof(IEntity<TKey>.Id)), Captured(id));
 
         return Expression.Lambda<Func<TEntity, bool>>(body, parameter);
     }
@@ -494,30 +529,61 @@ public class Repository<TEntity, TKey>(DbContext dbContext, RepositoryOptions? o
     }
 
     /// <summary>
-    /// Returns the entity to operate on when only its key is known: the tracked instance if there is one, otherwise a stub carrying only
-    /// the key. A stub cannot work when the entity has a concurrency token (it would be compared with an empty value and always fail),
-    /// so in that case the row is loaded, tracked, ignoring the query filters (logically deleted rows must be reachable).
+    /// Wraps a value so that EF Core sends it as a query parameter, as it does for a captured variable, instead of a literal.
     /// </summary>
-    /// <exception cref="DbUpdateConcurrencyException">The entity has a concurrency token and no row with the given key exists.</exception>
-    private async Task<TEntity> TrackedOrStubAsync(TKey id, CancellationToken cancellationToken)
+    private static MemberExpression Captured<TValue>(TValue value)
+        => Expression.Field(Expression.Constant(new StrongBox<TValue>(value)), nameof(StrongBox<TValue>.Value));
+
+    /// <summary>
+    /// Ignores the soft delete filter only: any other query filter (for example tenant isolation) stays in force.
+    /// </summary>
+    private static IQueryable<TEntity> WithDeleted(IQueryable<TEntity> query)
+        => query.IgnoreQueryFilters([ModelBuilderExtensions.SoftDeleteFilterName]);
+
+    private bool HasOtherQueryFilters()
+        => DbContext.Model.FindEntityType(typeof(TEntity))?.GetRootType().GetDeclaredQueryFilters()
+            .Any(f => f.Key != ModelBuilderExtensions.SoftDeleteFilterName) ?? false;
+
+    private TEntity? FindTracked(TKey id)
+        => DbContext.Set<TEntity>().Local.FirstOrDefault(e => EqualityComparer<TKey>.Default.Equals(e.Id, id));
+
+    /// <summary>
+    /// Applies a write to the entity with the given key and saves it. The tracked instance is used if there is one. Otherwise a
+    /// stub carrying only the key avoids a database round-trip, and is detached afterwards so it is never read as a real entity.
+    /// The row is loaded instead when a stub cannot work: the change stays pending (no auto save), the entity has a concurrency
+    /// token (the stub cannot know it), it has query filters besides soft delete (a stub would bypass them, for example tenant
+    /// isolation), or the key has its default value (EF Core would treat the stub as a new entity).
+    /// </summary>
+    /// <exception cref="DbUpdateConcurrencyException">No row with the given key exists.</exception>
+    private async Task WriteByIdAsync(TKey id, Action<TEntity> change, CancellationToken cancellationToken)
     {
-        var set = DbContext.Set<TEntity>();
-        var tracked = set.Local.FirstOrDefault(e => EqualityComparer<TKey>.Default.Equals(e.Id, id));
+        var entity = FindTracked(id);
+        var isStub = false;
 
-        if (tracked is not null)
+        if (entity is null)
         {
-            return tracked;
+            var hasConcurrencyToken = DbContext.Model.FindEntityType(typeof(TEntity))?.GetProperties().Any(p => p.IsConcurrencyToken) ?? false;
+            isStub = autoSave && !hasConcurrencyToken && !HasOtherQueryFilters() && !EqualityComparer<TKey>.Default.Equals(id, default);
+
+            entity = isStub
+                ? new TEntity { Id = id }
+                : await WithDeleted(DbContext.Set<TEntity>()).FirstOrDefaultAsync(ById(id), cancellationToken).ConfigureAwait(false)
+                    ?? throw new DbUpdateConcurrencyException($"No {typeof(TEntity).Name} with id '{id}' exists.");
         }
 
-        var hasConcurrencyToken = DbContext.Model.FindEntityType(typeof(TEntity))?.GetProperties().Any(p => p.IsConcurrencyToken) ?? false;
-
-        if (!hasConcurrencyToken)
+        try
         {
-            return new TEntity { Id = id };
-        }
+            change(entity);
 
-        return await set.IgnoreQueryFilters().FirstOrDefaultAsync(ById(id), cancellationToken).ConfigureAwait(false)
-            ?? throw new DbUpdateConcurrencyException($"No {typeof(TEntity).Name} with id '{id}' exists.");
+            await SaveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (isStub)
+            {
+                DbContext.Entry(entity).State = EntityState.Detached;
+            }
+        }
     }
 
     /// <summary>

@@ -24,7 +24,7 @@ public class PaginatedResult<T>
     /// <summary>
     /// Gets the total number of pages.
     /// </summary>
-    public int TotalPages => PageSize > 0 ? (TotalItems + PageSize - 1) / PageSize : 0;
+    public int TotalPages => PageSize > 0 ? TotalItems / PageSize + (TotalItems % PageSize == 0 ? 0 : 1) : 0;
 
     /// <summary>
     /// Gets a value indicating whether a page exists before the current one.

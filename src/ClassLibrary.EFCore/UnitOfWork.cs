@@ -38,8 +38,25 @@ public class UnitOfWork(DbContext dbContext) : IUnitOfWork
 
         var strategy = dbContext.Database.CreateExecutionStrategy();
 
+        // A retry clears the change tracker, which would silently discard changes staged before this call
+        if (strategy.RetriesOnFailure && dbContext.ChangeTracker.HasChanges())
+        {
+            throw new InvalidOperationException("Save or discard the pending changes first: with retries enabled, "
+                + "all the changes of the transaction must be made inside the action.");
+        }
+
+        var isRetry = false;
+
         return await strategy.ExecuteAsync(async ct =>
         {
+            // Entities of the failed attempt hold values and states that were rolled back
+            if (isRetry)
+            {
+                dbContext.ChangeTracker.Clear();
+            }
+
+            isRetry = true;
+
             await using var transaction = await dbContext.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
             var result = await action(ct).ConfigureAwait(false);
