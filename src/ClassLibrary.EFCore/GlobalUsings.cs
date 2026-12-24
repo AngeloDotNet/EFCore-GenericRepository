@@ -1,4 +1,10 @@
 ﻿global using System.Linq.Expressions;
+global using System.Runtime.CompilerServices;
 global using ClassLibrary.EFCore.Interfaces;
+global using ClassLibrary.EFCore.Specifications;
+global using ClassLibrary.EFCore.Locking;
+global using Microsoft.EntityFrameworkCore.Infrastructure;
+global using Microsoft.EntityFrameworkCore.Metadata;
+global using Microsoft.EntityFrameworkCore.Storage;
 global using Microsoft.EntityFrameworkCore;
 global using Microsoft.EntityFrameworkCore.Query;
