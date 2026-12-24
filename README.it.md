@@ -9,16 +9,18 @@
 
 Un repository generico e una unit of work leggeri per Entity Framework Core, per non riscrivere in ogni progetto lo stesso codice di CRUD, query e paginazione.
 
-[![NuGet](https://img.shields.io/nuget/v/NET10Library.EFCore.svg?style=flat-square)](https://www.nuget.org/packages/NET10Library.EFCore)
-[![NuGet downloads](https://img.shields.io/nuget/dt/NET10Library.EFCore.svg?style=flat-square)](https://www.nuget.org/packages/NET10Library.EFCore)
+[![Latest release](https://img.shields.io/github/v/release/AngeloDotNet/EFCore-GenericRepository?style=flat-square)](https://github.com/AngeloDotNet/EFCore-GenericRepository/releases/latest)
 
 **Installazione**
 
-La libreria è disponibile su [NuGet](https://www.nuget.org/packages/NET10Library.EFCore). Basta cercare *NET10Library.EFCore* nella finestra di Gestione pacchetti oppure eseguire questo comando con la .NET CLI (richiede il .NET 10 SDK):
+Dalla versione 1.1 il pacchetto *NET10Library.EFCore* è pubblicato sul feed `nuget.aepserver.it` (richiede l'SDK .NET 10). Aggiungi il feed una volta, poi il pacchetto:
 
 ```shell
+dotnet nuget add source http://nuget.aepserver.it/v3/index.json --name aepserver --allow-insecure-connections
 dotnet add package NET10Library.EFCore
 ```
+
+Il feed è servito in HTTP semplice, da qui `--allow-insecure-connections`: il download non è cifrato. Su NuGet.org ci sono solo le versioni 1.0 precedenti.
 
 **Requisiti delle entità**
 
