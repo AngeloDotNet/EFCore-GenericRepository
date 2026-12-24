@@ -1,3 +1,5 @@
+![EF Core Generic Repository](https://raw.githubusercontent.com/AngeloDotNet/EFCore-GenericRepository/main/banner.png)
+
 # Entity Framework Core Generic Repository
 
 🇮🇹 [Leggi in italiano](https://github.com/AngeloDotNet/EFCore-GenericRepository/blob/main/README.it.md)
@@ -197,6 +199,8 @@ var everything = await repository.IncludingDeleted().GetAllAsync();   // deleted
 
 Deletions made directly on the `DbContext` (`Remove`) are not converted: only the repository applies the soft delete.
 
+`ApplySoftDeleteQueryFilter()` registers a named filter, `SoftDelete`, and `IncludingDeleted()` ignores only that one: your other query filters, for example tenant isolation, stay in force. A filter already declared without a name on the same entity is kept (under the name `Entity`); filters you declare after the call must be named, because EF Core does not allow named and unnamed filters on the same entity. If you hide deleted rows with a filter of your own instead, `IncludingDeleted()` does not ignore it. `DisableQueryFilters()` in a specification, and `IgnoreQueryFilters()` without arguments, still ignore **every** filter.
+
 **Optimistic concurrency**
 
 Implement `IConcurrencyAware` (a `byte[] RowVersion`) and call `ApplyConcurrencyTokens()` in `OnModelCreating`. Every update and delete then checks the token, and a stale entity makes EF Core throw `DbUpdateConcurrencyException`, which the repository does not wrap:
@@ -272,7 +276,7 @@ await unitOfWork.ExecuteInTransactionAsync(async ct =>
 }, cancellationToken);
 ```
 
-It throws `InvalidOperationException` outside a transaction and `NotSupportedException` with providers that have no row lock syntax (SQLite, in-memory); only single-column primary keys are supported. Keep these transactions short: long ones block other writers and can cause deadlocks.
+It throws `InvalidOperationException` outside a transaction and `NotSupportedException` with providers that have no row lock syntax (SQLite, in-memory); only single-column primary keys are supported. Keep these transactions short: long ones block other writers and can cause deadlocks. An entity already tracked by the context is reloaded with the locked values, unless it has pending changes, which are kept.
 
 **Unit of work and transactions**
 
@@ -290,6 +294,8 @@ public class TransferService(IRepository<Account, int> accounts, IUnitOfWork uni
 
 With `AutoSave = false`, call `unitOfWork.SaveChangesAsync()` to persist the pending changes in one go.
 
+When the provider retries on transient failures (`EnableRetryOnFailure`), the whole action runs again with an empty change tracker. Read the entities **inside** the action, and save or discard any pending changes before calling `ExecuteInTransactionAsync`: otherwise it throws `InvalidOperationException`.
+
 **Behavior notes**
 
 - Read methods use no-tracking queries. Pass `asTracking: true` to `GetAllAsync`, `GetPagedAsync`, `FirstOrDefaultAsync` or `GetByIdAsync` to get tracked entities that you can modify and save with `IUnitOfWork.SaveChangesAsync`.
@@ -298,7 +304,7 @@ With `AutoSave = false`, call `unitOfWork.SaveChangesAsync()` to persist the pen
 - Created and updated entities are no longer detached after saving, so database-generated values are available on the instance and the context keeps its normal change tracking.
 - Because created entities stay tracked, updating a different instance with the same key in the same context throws; reuse the tracked instance or clear the change tracker (a new scope per request avoids the issue).
 - EF Core exceptions (`DbUpdateException`, `DbUpdateConcurrencyException`) are propagated as they are, instead of being wrapped in `InvalidOperationException` as in earlier versions.
-- `DeleteByIdAsync` removes the entity without loading it; it throws `DbUpdateConcurrencyException` when no row has that id.
+- `DeleteByIdAsync`, `HardDeleteByIdAsync` and `RestoreAsync` do not load the entity, unless auto save is off, the entity has a concurrency token or query filters besides soft delete, or the id is the default value. They throw `DbUpdateConcurrencyException` when no visible row has that id.
 
 **Composite keys**
 
